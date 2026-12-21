@@ -1,0 +1,238 @@
+#!/usr/bin/env bash
+set -Eeuo pipefail
+
+ROOT="${NEXUS_ROOT:-/home/bleez/nexus}"
+BRANCH="${NEXUS_BRANCH:-main}"
+BIN_DIR="$ROOT/target/release"
+LOG_DIR="${XDG_STATE_HOME:-$HOME/.local/state}/nexus"
+LOG_FILE="$LOG_DIR/deploy.log"
+LOCK_FILE="${TMPDIR:-/tmp}/nexus-deploy.lock"
+SCRIPT="$ROOT/scripts/nexusctl"
+
+export PATH="$HOME/.cargo/bin:/usr/local/bin:/usr/bin:/bin:$PATH"
+
+mkdir -p "$LOG_DIR"
+
+usage() {
+    cat <<'USAGE'
+NEXUS control
+
+Usage:
+  scripts/nexusctl setup    Build, register services, and enable hourly deployment
+  scripts/nexusctl deploy   Fetch main, build, restart, and health-check
+  scripts/nexusctl timer    Install and enable the hourly deployment timer
+  scripts/nexusctl status   Show service/timer state and local health checks
+
+Environment:
+  NEXUS_ROOT    Project directory (default: /home/bleez/nexus)
+  NEXUS_BRANCH  Git branch to deploy (default: main)
+USAGE
+}
+
+require_command() {
+    command -v "$1" >/dev/null 2>&1 || {
+        echo "ERROR: required command not found: $1" >&2
+        exit 1
+    }
+}
+
+build() {
+    require_command cargo
+    echo "Building NEXUS API and website..."
+    cargo build --release --bins
+}
+
+ensure_service() {
+    local name="$1"
+    local executable="$2"
+
+    if systemctl --user cat "$name.service" >/dev/null 2>&1; then
+        echo "Service $name already exists."
+    else
+        require_command uberspace
+        echo "Registering $name..."
+        uberspace service add "$name" "$executable" --workdir "$ROOT"
+    fi
+
+    systemctl --user enable "$name.service" >/dev/null 2>&1 || true
+    systemctl --user restart "$name.service"
+}
+
+install_timer() {
+    local unit_dir="$HOME/.config/systemd/user"
+    mkdir -p "$unit_dir"
+
+    cat > "$unit_dir/nexus-deploy.service" <<UNIT
+[Unit]
+Description=Fetch and deploy NEXUS from GitHub
+
+[Service]
+Type=oneshot
+WorkingDirectory=$ROOT
+ExecStart=$SCRIPT deploy
+UNIT
+
+    cat > "$unit_dir/nexus-deploy.timer" <<'UNIT'
+[Unit]
+Description=Check NEXUS GitHub updates hourly
+
+[Timer]
+OnCalendar=hourly
+Persistent=true
+RandomizedDelaySec=60
+
+[Install]
+WantedBy=timers.target
+UNIT
+
+    systemctl --user daemon-reload
+    systemctl --user enable --now nexus-deploy.timer
+    echo "Hourly NEXUS deployment timer enabled."
+}
+
+wait_for_health() {
+    local attempt
+    for attempt in $(seq 1 15); do
+        if curl -fsS --max-time 3 http://127.0.0.1:8321/nexus/v1/health >/dev/null &&
+           curl -fsS --max-time 3 http://127.0.0.1:8322/nexus/ >/dev/null; then
+            return 0
+        fi
+        sleep 2
+    done
+    return 1
+}
+
+do_setup() {
+    cd "$ROOT"
+    build
+    ensure_service nexus "$BIN_DIR/nexus"
+    ensure_service nexus-web "$BIN_DIR/nexus-web"
+    install_timer
+
+    echo
+    echo "NEXUS services are configured."
+    echo "Check your public HTTP backends with: uberspace web backend list"
+    echo "Expected routes:"
+    echo "  apis.bleez.uber.space/nexus -> port 8321 (keep prefix)"
+    echo "  bleez.uber.space/nexus     -> port 8322 (keep prefix)"
+    echo "The script does not add web backends automatically, to avoid duplicate routes."
+}
+
+do_deploy() {
+    require_command git
+    require_command cargo
+    require_command curl
+    require_command flock
+
+    exec 9>"$LOCK_FILE"
+    flock -n 9 || {
+        echo "Another NEXUS deployment is already running; skipping."
+        return 0
+    }
+
+    cd "$ROOT"
+    exec >> "$LOG_FILE" 2>&1
+
+    echo
+    echo "=== NEXUS deployment $(date -Is) ==="
+
+    if [[ -n "$(git status --porcelain)" ]]; then
+        echo "ERROR: working tree is dirty; refusing to overwrite local changes."
+        return 1
+    fi
+
+    local current_commit new_commit backup_dir had_api=0 had_web=0
+    current_commit="$(git rev-parse HEAD)"
+
+    git fetch origin "$BRANCH"
+    new_commit="$(git rev-parse "origin/$BRANCH")"
+
+    if [[ "$current_commit" == "$new_commit" ]]; then
+        echo "Already up to date at $current_commit."
+        return 0
+    fi
+
+    if ! git merge-base --is-ancestor "$current_commit" "$new_commit"; then
+        echo "ERROR: update is not a fast-forward; deployment aborted."
+        return 1
+    fi
+
+    backup_dir="$BIN_DIR/.deploy-backup"
+    mkdir -p "$backup_dir"
+    if [[ -x "$BIN_DIR/nexus" ]]; then
+        cp -p "$BIN_DIR/nexus" "$backup_dir/nexus"
+        had_api=1
+    fi
+    if [[ -x "$BIN_DIR/nexus-web" ]]; then
+        cp -p "$BIN_DIR/nexus-web" "$backup_dir/nexus-web"
+        had_web=1
+    fi
+
+    echo "Updating $current_commit -> $new_commit"
+    git merge --ff-only "origin/$BRANCH"
+
+    if ! cargo build --release --bins; then
+        echo "BUILD FAILED; restoring source and previous binaries."
+        git reset --hard "$current_commit"
+        [[ "$had_api" -eq 0 ]] || cp -p "$backup_dir/nexus" "$BIN_DIR/nexus"
+        [[ "$had_web" -eq 0 ]] || cp -p "$backup_dir/nexus-web" "$BIN_DIR/nexus-web"
+        return 1
+    fi
+
+    systemctl --user restart nexus.service
+    systemctl --user restart nexus-web.service
+
+    if ! wait_for_health; then
+        echo "HEALTH CHECK FAILED; rolling source and binaries back."
+        git reset --hard "$current_commit"
+        if [[ "$had_api" -eq 1 ]]; then
+            cp -p "$backup_dir/nexus" "$BIN_DIR/nexus"
+        fi
+        if [[ "$had_web" -eq 1 ]]; then
+            cp -p "$backup_dir/nexus-web" "$BIN_DIR/nexus-web"
+        fi
+        systemctl --user restart nexus.service || true
+        systemctl --user restart nexus-web.service || true
+        exit 1
+    fi
+
+    rm -rf "$backup_dir"
+    echo "Deployment successful: $new_commit"
+}
+
+do_status() {
+    echo "=== NEXUS services ==="
+    systemctl --user --no-pager --full status nexus.service nexus-web.service || true
+    echo
+    echo "=== Deployment timer ==="
+    systemctl --user list-timers nexus-deploy.timer --no-pager || true
+    echo
+    echo "=== Local API health ==="
+    curl -i --max-time 5 http://127.0.0.1:8321/nexus/v1/health || true
+    echo
+    echo "=== Local website ==="
+    curl -I --max-time 5 http://127.0.0.1:8322/nexus/ || true
+}
+
+case "${1:-}" in
+    setup)
+        do_setup
+        ;;
+    deploy)
+        do_deploy
+        ;;
+    timer)
+        install_timer
+        ;;
+    status)
+        do_status
+        ;;
+    -h|--help|help|"")
+        usage
+        ;;
+    *)
+        echo "Unknown command: $1" >&2
+        usage >&2
+        exit 2
+        ;;
+esac
